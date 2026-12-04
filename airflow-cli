@@ -183,7 +183,7 @@ class Client:
             try:
                 return http(method, url, body=body, headers={**auth_headers(self.inst), 'Accept': accept}, ctx=self.ctx)
             except HTTPFailure as e:
-                if e.code == 401 and renewable and attempt == 0:
+                if e.code in (401, 403) and renewable and attempt == 0:
                     self.refresh()
                     continue
                 die(f'{method} {path}: {e}', 1)
