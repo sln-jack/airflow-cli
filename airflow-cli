@@ -1,0 +1,481 @@
+#!/usr/bin/env python3
+"""Command-line client for Apache Airflow 2.x and 3.x."""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import datetime
+import getpass
+import json
+import os
+import ssl
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+AUTH = Path(os.environ.get('XDG_DATA_HOME') or Path.home()/'.local/share')/'airflow-cli/auth.json'
+RUN_FINISHED = {'success', 'failed'}
+TI_FINISHED = {'success', 'failed', 'upstream_failed', 'skipped', 'removed'}
+TI_OK = {'success', 'skipped'}
+POLL = 5
+
+
+def die(msg: str, code: int = 2):
+    print(f'airflow-cli: {msg}', file=sys.stderr)
+    sys.exit(code)
+
+
+def q(seg) -> str:
+    return urllib.parse.quote(str(seg), safe='')
+
+
+def short(ts) -> str:
+    return (ts or '')[:19].replace('T', ' ')
+
+
+#------ Credentials --------------------------------------------------------------------------------------------
+
+def read_auth() -> dict:
+    try:
+        return json.loads(AUTH.read_text())
+    except FileNotFoundError:
+        return {'instances': {}}
+
+
+def write_auth(data: dict):
+    AUTH.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(AUTH, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, 'w') as f:
+        json.dump(data, f, indent=2)
+
+
+def pick_instance(arg: str | None) -> tuple[str, dict]:
+    instances = read_auth()['instances']
+    if not instances:
+        die(f'not authenticated; run `airflow-cli auth <url>` (writes {AUTH})')
+    arg = arg or os.environ.get('AIRFLOW_CLI_INSTANCE')
+    if arg is None:
+        if len(instances) == 1:
+            return next(iter(instances.items()))
+        die('multiple instances; pass -i <name>: ' + ', '.join(instances))
+    if arg in instances:
+        return arg, instances[arg]
+    matches = [n for n in instances if arg in n]
+    if len(matches) == 1:
+        return matches[0], instances[matches[0]]
+    die(f'{arg!r} matches {"no instance" if not matches else ", ".join(matches)}; known: ' + ', '.join(instances))
+
+
+#------ HTTP ---------------------------------------------------------------------------------------------------
+
+class HTTPFailure(Exception):
+    def __init__(self, code: int, body: str):
+        super().__init__(f'HTTP {code} {body}')
+        self.code, self.body = code, body
+
+
+def http(method: str, url: str, *, body=None, headers=None, ctx=None) -> str:
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(url, data=data, method=method)
+    for k, v in (headers or {}).items():
+        req.add_header(k, v)
+    if data is not None:
+        req.add_header('Content-Type', 'application/json')
+    try:
+        with urllib.request.urlopen(req, timeout=60, context=ctx) as resp:
+            return resp.read().decode(errors='replace')
+    except urllib.error.HTTPError as e:
+        raise HTTPFailure(e.code, e.read().decode(errors='replace').strip()[:2000])
+    except urllib.error.URLError as e:
+        hint = '; re-run `airflow-cli auth --insecure <url>` to skip verification' \
+            if isinstance(e.reason, ssl.SSLCertVerificationError) else ''
+        die(f'{method} {url}: {e.reason}{hint}', 1)
+
+
+def ssl_ctx(insecure: bool):
+    return ssl._create_unverified_context() if insecure else None
+
+
+def fetch_jwt(url: str, username: str, password: str, ctx) -> str:
+    text = http('POST', url + '/auth/token', body={'username': username, 'password': password}, ctx=ctx)
+    return json.loads(text)['access_token']
+
+
+class Client:
+    """Airflow 2.x uses /api/v1 with basic auth; 3.x uses /api/v2 with a JWT fetched by username and password."""
+
+    def __init__(self, name: str, inst: dict):
+        self.name, self.inst = name, inst
+        self.major = inst['major']
+        self.base = inst['url'] + ('/api/v1' if self.major == 2 else '/api/v2')
+        self.ctx = ssl_ctx(inst.get('insecure', False))
+
+    def auth_header(self) -> str:
+        if self.major == 2:
+            raw = f'{self.inst["username"]}:{self.inst["password"]}'.encode()
+            return 'Basic ' + base64.b64encode(raw).decode()
+        if not self.inst.get('token'):
+            self.refresh()
+        return 'Bearer ' + self.inst['token']
+
+    def refresh(self):
+        try:
+            self.inst['token'] = fetch_jwt(self.inst['url'], self.inst['username'], self.inst['password'], self.ctx)
+        except HTTPFailure as e:
+            die(f'login to {self.name} failed: {e}; re-run `airflow-cli auth {self.inst["url"]}`', 1)
+        data = read_auth()
+        data['instances'][self.name] = self.inst
+        write_auth(data)
+
+    def request(self, method: str, path: str, body=None, accept: str = 'application/json', params=None) -> str:
+        url = self.base + path
+        if params:
+            url += '?' + urllib.parse.urlencode({k: v for k, v in params.items() if v is not None}, doseq=True)
+        for attempt in range(2):
+            headers = {'Authorization': self.auth_header(), 'Accept': accept}
+            try:
+                return http(method, url, body=body, headers=headers, ctx=self.ctx)
+            except HTTPFailure as e:
+                if e.code == 401 and self.major == 3 and attempt == 0:
+                    self.refresh()
+                    continue
+                die(f'{method} {path}: {e}', 1)
+
+    def get(self, path: str, **params):
+        return json.loads(self.request('GET', path, params=params) or 'null')
+
+    def send(self, method: str, path: str, body=None):
+        return json.loads(self.request(method, path, body=body if body is not None else {}) or 'null')
+
+    def paged(self, path: str, key: str, limit: int | None = None, **params) -> list:
+        items, offset = [], 0
+        while True:
+            page = self.get(path, limit=100, offset=offset, **params)
+            batch = page.get(key) or []
+            items += batch
+            offset += len(batch)
+            if not batch or offset >= page.get('total_entries', 0) or (limit and len(items) >= limit):
+                return items[:limit] if limit else items
+
+
+#------ Helpers ------------------------------------------------------------------------------------------------
+
+def run_path(dag: str, run: str) -> str:
+    return f'/dags/{q(dag)}/dagRuns/{q(run)}'
+
+
+def task_instances(c: Client, dag: str, run: str) -> list:
+    return c.paged(run_path(dag, run) + '/taskInstances', 'task_instances')
+
+
+def ti_label(ti: dict) -> str:
+    mi = ti.get('map_index', -1)
+    return ti['task_id'] + (f'[{mi}]' if mi is not None and mi >= 0 else '')
+
+
+def parse_conf(items: list[str]) -> dict:
+    conf = {}
+    for item in items:
+        if item.lstrip().startswith('{'):
+            conf.update(json.loads(item))
+        elif '=' in item:
+            k, v = item.split('=', 1)
+            conf[k] = v
+        else:
+            die(f'bad --conf {item!r}; expected key=value or a JSON object')
+    return conf
+
+
+def print_table(rows: list[list], headers: list[str]):
+    rows = [[('' if v is None else str(v)) for v in r] for r in rows]
+    widths = [max([len(h)] + [len(r[i]) for r in rows]) for i, h in enumerate(headers)]
+    for r in [headers] + rows:
+        print('  '.join(v.ljust(w) for v, w in zip(r, widths)).rstrip())
+
+
+def follow_run(c: Client, dag: str, run: str, quiet: bool = False) -> int:
+    """Poll a DAG run until it finishes, printing task state changes; return the shell exit code."""
+    seen = {}
+    while True:
+        state = c.get(run_path(dag, run))['state']
+        if not quiet:
+            for ti in task_instances(c, dag, run):
+                label, ti_state = ti_label(ti), ti.get('state') or 'none'
+                if seen.get(label) != ti_state:
+                    if label in seen or ti_state != 'none':
+                        print(f'{time.strftime("%H:%M:%S")}  {label}: {ti_state}', flush=True)
+                    seen[label] = ti_state
+        if state in RUN_FINISHED:
+            print(f'airflow-cli: run {run} finished: {state}', file=sys.stderr)
+            if state == 'failed':
+                failed = [ti_label(t) for t in task_instances(c, dag, run) if t.get('state') in ('failed', 'upstream_failed')]
+                if failed:
+                    print('airflow-cli: failed tasks: ' + ', '.join(failed), file=sys.stderr)
+            return 0 if state == 'success' else 1
+        time.sleep(POLL)
+
+
+def format_log(c: Client, text: str) -> list[str]:
+    if c.major == 2:
+        return text.splitlines()
+    lines = []
+    for entry in json.loads(text).get('content') or []:
+        if isinstance(entry, str):
+            lines.append(entry)
+            continue
+        ts, level, event = entry.get('timestamp'), entry.get('level'), entry.get('event', '')
+        prefix = ' '.join(p for p in [f'[{short(ts)}]' if ts else '', (level or '').upper()] if p)
+        lines.append(f'{prefix} {event}' if prefix else str(event))
+    return lines
+
+
+#------ Commands -----------------------------------------------------------------------------------------------
+
+def cmd_auth(a):
+    url = a.url.rstrip('/')
+    if '://' not in url:
+        url = 'https://' + url
+    ctx = ssl_ctx(a.insecure)
+    try:
+        version = json.loads(http('GET', url + '/api/v2/version', ctx=ctx))['version']
+        major = 3
+    except (HTTPFailure, ValueError, KeyError):
+        try:
+            http('GET', url + '/api/v1/health', ctx=ctx)
+        except HTTPFailure as e:
+            die(f'{url} does not look like Airflow (no /api/v2/version or /api/v1/health: {e})', 1)
+        version, major = None, 2
+    print(f'Detected Airflow {version or "2.x"} at {url}', file=sys.stderr)
+
+    username = a.username or input('Username: ')
+    password = getpass.getpass('Password: ')
+    inst = {'url': url, 'major': major, 'version': version, 'username': username, 'password': password,
+            'insecure': a.insecure}
+    name = urllib.parse.urlparse(url).netloc
+    try:
+        if major == 3:
+            inst['token'] = fetch_jwt(url, username, password, ctx)
+        else:
+            headers = {'Authorization': Client(name, inst).auth_header()}
+            inst['version'] = json.loads(http('GET', url + '/api/v1/version', headers=headers, ctx=ctx))['version']
+    except HTTPFailure as e:
+        hint = ' (Airflow 2 needs basic_auth in [api] auth_backends)' if major == 2 else ''
+        die(f'login failed: {e}{hint}', 1)
+
+    data = read_auth()
+    data['instances'][name] = inst
+    write_auth(data)
+    print(f'Authenticated to {name} (Airflow {inst["version"]}) as {username}; wrote {AUTH}')
+
+
+def cmd_instances(a):
+    rows = [[n, i.get('version'), i['url'], i['username']] for n, i in read_auth()['instances'].items()]
+    print_table(rows, ['NAME', 'VERSION', 'URL', 'USER'])
+
+
+def cmd_dags(c: Client, a):
+    dags = c.paged('/dags', 'dags', dag_id_pattern=a.pattern, paused=a.paused)
+    if a.json:
+        return print(json.dumps(dags, indent=2))
+    rows = []
+    for d in dags:
+        schedule = d.get('timetable_summary') or d.get('timetable_description') or (d.get('schedule_interval') or {}).get('value')
+        rows.append([d['dag_id'], 'yes' if d.get('is_paused') else 'no', schedule,
+                     ','.join(t['name'] for t in d.get('tags') or [])])
+    print_table(rows, ['DAG', 'PAUSED', 'SCHEDULE', 'TAGS'])
+
+
+def cmd_runs(c: Client, a):
+    runs = c.paged(f'/dags/{q(a.dag)}/dagRuns', 'dag_runs', limit=a.n, order_by='-id', state=a.state)
+    if a.json:
+        return print(json.dumps(runs, indent=2))
+    rows = [[r['dag_run_id'], r['state'], r.get('run_type'), short(r.get('logical_date') or r.get('execution_date')),
+             short(r.get('start_date')), short(r.get('end_date'))] for r in runs]
+    print_table(rows, ['RUN', 'STATE', 'TYPE', 'LOGICAL DATE', 'START', 'END'])
+
+
+def cmd_trigger(c: Client, a):
+    dag = c.get(f'/dags/{q(a.dag)}')
+    if dag.get('is_paused'):
+        print(f'airflow-cli: warning: {a.dag} is paused, so the run will stay queued until it is unpaused', file=sys.stderr)
+    body = {'conf': parse_conf(a.conf)}
+    if c.major == 3:
+        body['logical_date'] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    if a.run_id:
+        body['dag_run_id'] = a.run_id
+    if a.note:
+        body['note'] = a.note
+    run = c.send('POST', f'/dags/{q(a.dag)}/dagRuns', body)
+    print(f'airflow-cli: triggered {a.dag} run {run["dag_run_id"]}', file=sys.stderr)
+    if a.json:
+        print(json.dumps(run, indent=2))
+    elif not a.wait:
+        print(run['dag_run_id'])
+    if a.wait:
+        sys.exit(follow_run(c, a.dag, run['dag_run_id'], a.quiet))
+
+
+def cmd_status(c: Client, a):
+    run = c.get(run_path(a.dag, a.run))
+    tis = task_instances(c, a.dag, a.run)
+    if a.json:
+        print(json.dumps({'dag_run': run, 'task_instances': tis}, indent=2))
+    else:
+        print(f'{a.dag} {a.run}: {run["state"]} (started {short(run.get("start_date")) or "-"}, ended {short(run.get("end_date")) or "-"})')
+        rows = [[ti_label(t), t.get('state') or 'none', t.get('try_number'), short(t.get('start_date')),
+                 f'{t["duration"]:.0f}s' if t.get('duration') is not None else ''] for t in tis]
+        print_table(rows, ['TASK', 'STATE', 'TRY', 'START', 'DURATION'])
+    if run['state'] in RUN_FINISHED:
+        sys.exit(0 if run['state'] == 'success' else 1)
+
+
+def cmd_wait(c: Client, a):
+    sys.exit(follow_run(c, a.dag, a.run, a.quiet))
+
+
+def cmd_logs(c: Client, a):
+    task_path = run_path(a.dag, a.run) + f'/taskInstances/{q(a.task)}'
+    ti_path = task_path + (f'/{a.map_index}' if a.map_index >= 0 else '')
+    printed = 0
+    while True:
+        ti = c.get(ti_path)
+        attempt = a.try_number or ti.get('try_number') or 0
+        if attempt < 1:
+            if not a.follow:
+                die(f'{a.task} has not run yet (state: {ti.get("state") or "none"})', 1)
+        else:
+            params = {'full_content': 'true'}
+            if a.map_index >= 0:
+                params['map_index'] = a.map_index
+            accept = 'text/plain' if c.major == 2 else 'application/json'
+            text = c.request('GET', f'{task_path}/logs/{attempt}', accept=accept, params=params)
+            lines = format_log(c, text)
+            for line in lines[printed:]:
+                print(line, flush=True)
+            printed = len(lines)
+        state = ti.get('state')
+        if not a.follow:
+            return
+        if state in TI_FINISHED:
+            print(f'airflow-cli: {a.task} finished: {state}', file=sys.stderr)
+            sys.exit(0 if state in TI_OK else 1)
+        time.sleep(POLL)
+
+
+def cmd_clear(c: Client, a):
+    body = {'dry_run': a.dry_run, 'dag_run_id': a.run, 'only_failed': not a.all, 'reset_dag_runs': True,
+            'include_downstream': a.downstream}
+    if a.task:
+        body['task_ids'] = a.task
+    res = c.send('POST', f'/dags/{q(a.dag)}/clearTaskInstances', body)
+    tis = res.get('task_instances') or []
+    verb = 'would clear' if a.dry_run else 'cleared'
+    print(f'airflow-cli: {verb} {len(tis)} task instance(s)' + (': ' + ', '.join(ti_label(t) for t in tis) if tis else ''))
+
+
+def cmd_pause(c: Client, a, paused: bool = True):
+    dag = c.send('PATCH', f'/dags/{q(a.dag)}', {'is_paused': paused})
+    print(f'airflow-cli: {a.dag} is {"paused" if dag.get("is_paused") else "unpaused"}')
+
+
+def cmd_unpause(c: Client, a):
+    cmd_pause(c, a, paused=False)
+
+
+def cmd_api(c: Client, a):
+    body = json.loads(a.body) if a.body else None
+    path = a.path if a.path.startswith('/') else '/' + a.path
+    text = c.request(a.method.upper(), path, body)
+    try:
+        print(json.dumps(json.loads(text), indent=2))
+    except ValueError:
+        print(text)
+
+
+#------ CLI ----------------------------------------------------------------------------------------------------
+
+def main():
+    p = argparse.ArgumentParser(prog='airflow-cli', description='Command-line client for Apache Airflow 2.x and 3.x.')
+    p.add_argument('-i', '--instance', help='instance host or unique substring (default: $AIRFLOW_CLI_INSTANCE, or the only one)')
+    sub = p.add_subparsers(dest='cmd', required=True)
+
+    s = sub.add_parser('auth', help='detect the Airflow version and save credentials')
+    s.add_argument('url', help='Airflow URL, e.g. https://airflow.example.com')
+    s.add_argument('-u', '--username', help='prompted for if omitted')
+    s.add_argument('-k', '--insecure', action='store_true', help='skip TLS certificate verification on every request')
+
+    sub.add_parser('instances', help='list saved instances')
+
+    s = sub.add_parser('dags', help='list DAGs')
+    s.add_argument('pattern', nargs='?', help='substring of the DAG id')
+    s.add_argument('--paused', choices=['true', 'false'], help='only paused or unpaused DAGs')
+    s.add_argument('--json', action='store_true')
+
+    s = sub.add_parser('runs', help='list recent runs of a DAG, newest first')
+    s.add_argument('dag')
+    s.add_argument('-n', type=int, default=20)
+    s.add_argument('-s', '--state', choices=['queued', 'running', 'success', 'failed'])
+    s.add_argument('--json', action='store_true')
+
+    s = sub.add_parser('trigger', help='trigger a DAG run')
+    s.add_argument('dag')
+    s.add_argument('-c', '--conf', action='append', default=[], help='run conf as key=value or a JSON object (repeatable)')
+    s.add_argument('--run-id')
+    s.add_argument('-m', '--note', help='note shown on the run in the UI')
+    s.add_argument('-w', '--wait', action='store_true', help='wait for the run and exit with its result')
+    s.add_argument('-q', '--quiet', action='store_true', help='with --wait, do not print task state changes')
+    s.add_argument('--json', action='store_true', help='print the created run as JSON')
+
+    s = sub.add_parser('status', help='show a run and its task states (exit 1 if it failed)')
+    s.add_argument('dag')
+    s.add_argument('run')
+    s.add_argument('--json', action='store_true')
+
+    s = sub.add_parser('wait', help='wait for a run to finish and exit with its result')
+    s.add_argument('dag')
+    s.add_argument('run')
+    s.add_argument('-q', '--quiet', action='store_true', help='do not print task state changes')
+
+    s = sub.add_parser('logs', help='print a task log')
+    s.add_argument('dag')
+    s.add_argument('run')
+    s.add_argument('task')
+    s.add_argument('--try', dest='try_number', type=int, help='attempt number (default: latest)')
+    s.add_argument('--map-index', type=int, default=-1)
+    s.add_argument('-f', '--follow', action='store_true', help='stream until the task finishes and exit with its result')
+
+    s = sub.add_parser('clear', help='clear task instances of a run so they re-run (failed ones by default)')
+    s.add_argument('dag')
+    s.add_argument('run')
+    s.add_argument('-t', '--task', action='append', help='only this task id (repeatable)')
+    s.add_argument('--all', action='store_true', help='clear all matching tasks, not just failed ones')
+    s.add_argument('--downstream', action='store_true', help='also clear downstream tasks')
+    s.add_argument('--dry-run', action='store_true', help='show what would be cleared')
+
+    for name in ('pause', 'unpause'):
+        s = sub.add_parser(name, help=f'{name} a DAG')
+        s.add_argument('dag')
+
+    s = sub.add_parser('api', help='raw API request under /api/v1 or /api/v2, e.g. `airflow-cli api GET /pools`')
+    s.add_argument('method')
+    s.add_argument('path')
+    s.add_argument('body', nargs='?', help='JSON body')
+
+    a = p.parse_args()
+    if a.cmd == 'auth':
+        return cmd_auth(a)
+    if a.cmd == 'instances':
+        return cmd_instances(a)
+    c = Client(*pick_instance(a.instance))
+    try:
+        globals()['cmd_' + a.cmd](c, a)
+    except KeyboardInterrupt:
+        sys.exit(130)
+
+
+if __name__ == '__main__':
+    main()
