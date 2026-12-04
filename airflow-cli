@@ -7,8 +7,11 @@ import argparse
 import base64
 import datetime
 import getpass
+import http.client as http_client
+from http.cookiejar import CookieJar
 import json
 import os
+import re
 import ssl
 import sys
 import time
@@ -94,6 +97,8 @@ def http(method: str, url: str, *, body=None, headers=None, ctx=None) -> str:
         hint = '; re-run `airflow-cli auth --insecure <url>` to skip verification' \
             if isinstance(e.reason, ssl.SSLCertVerificationError) else ''
         die(f'{method} {url}: {e.reason}{hint}', 1)
+    except (http_client.HTTPException, OSError) as e:
+        die(f'{method} {url}: {e or type(e).__name__}', 1)
 
 
 def ssl_ctx(insecure: bool):
@@ -105,26 +110,62 @@ def fetch_jwt(url: str, username: str, password: str, ctx) -> str:
     return json.loads(text)['access_token']
 
 
+def session_login(url: str, username: str, password: str, ctx) -> str:
+    """Log in through the Airflow 2 web form like a browser and return the session cookie."""
+    jar = CookieJar()
+    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar), urllib.request.HTTPSHandler(context=ctx))
+    try:
+        page = opener.open(url + '/login/', timeout=60).read().decode(errors='replace')
+        m = re.search(r'name="csrf_token"[^>]*value="([^"]+)"', page) or \
+            re.search(r'value="([^"]+)"[^>]*name="csrf_token"', page)
+        if not m:
+            raise HTTPFailure(0, 'no csrf_token on the login page')
+        form = urllib.parse.urlencode({'csrf_token': m.group(1), 'username': username, 'password': password})
+        final = opener.open(url + '/login/', data=form.encode(), timeout=60).geturl()
+    except urllib.error.HTTPError as e:
+        raise HTTPFailure(e.code, e.read().decode(errors='replace').strip()[:500])
+    except (urllib.error.URLError, http_client.HTTPException, OSError) as e:
+        die(f'POST {url}/login/: {getattr(e, "reason", e)}', 1)
+    session = next((c.value for c in jar if c.name == 'session'), None)
+    if '/login' in urllib.parse.urlparse(final).path or not session:
+        raise HTTPFailure(401, 'invalid username or password')
+    return session
+
+
+def login(inst: dict, ctx) -> str | None:
+    """Fresh credential for the instance's auth mode: a JWT, a session cookie, or None for basic auth."""
+    mode = inst['auth_mode']
+    if mode == 'jwt':
+        return fetch_jwt(inst['url'], inst['username'], inst['password'], ctx)
+    if mode == 'session':
+        return session_login(inst['url'], inst['username'], inst['password'], ctx)
+    return None
+
+
+def auth_headers(inst: dict) -> dict:
+    mode = inst['auth_mode']
+    if mode == 'basic':
+        raw = f'{inst["username"]}:{inst["password"]}'.encode()
+        return {'Authorization': 'Basic ' + base64.b64encode(raw).decode()}
+    if mode == 'jwt':
+        return {'Authorization': 'Bearer ' + inst['credential']}
+    return {'Cookie': 'session=' + inst['credential']}
+
+
 class Client:
-    """Airflow 2.x uses /api/v1 with basic auth; 3.x uses /api/v2 with a JWT fetched by username and password."""
+    """Airflow 2.x is /api/v1 (basic auth or a web session); 3.x is /api/v2 with a JWT. Expired logins are renewed."""
 
     def __init__(self, name: str, inst: dict):
+        if 'auth_mode' not in inst:
+            die(f'credentials for {name} are from an older version; re-run `airflow-cli auth {inst["url"]}`')
         self.name, self.inst = name, inst
         self.major = inst['major']
         self.base = inst['url'] + ('/api/v1' if self.major == 2 else '/api/v2')
         self.ctx = ssl_ctx(inst.get('insecure', False))
 
-    def auth_header(self) -> str:
-        if self.major == 2:
-            raw = f'{self.inst["username"]}:{self.inst["password"]}'.encode()
-            return 'Basic ' + base64.b64encode(raw).decode()
-        if not self.inst.get('token'):
-            self.refresh()
-        return 'Bearer ' + self.inst['token']
-
     def refresh(self):
         try:
-            self.inst['token'] = fetch_jwt(self.inst['url'], self.inst['username'], self.inst['password'], self.ctx)
+            self.inst['credential'] = login(self.inst, self.ctx)
         except HTTPFailure as e:
             die(f'login to {self.name} failed: {e}; re-run `airflow-cli auth {self.inst["url"]}`', 1)
         data = read_auth()
@@ -135,12 +176,14 @@ class Client:
         url = self.base + path
         if params:
             url += '?' + urllib.parse.urlencode({k: v for k, v in params.items() if v is not None}, doseq=True)
+        renewable = self.inst['auth_mode'] != 'basic'
+        if renewable and not self.inst.get('credential'):
+            self.refresh()
         for attempt in range(2):
-            headers = {'Authorization': self.auth_header(), 'Accept': accept}
             try:
-                return http(method, url, body=body, headers=headers, ctx=self.ctx)
+                return http(method, url, body=body, headers={**auth_headers(self.inst), 'Accept': accept}, ctx=self.ctx)
             except HTTPFailure as e:
-                if e.code == 401 and self.major == 3 and attempt == 0:
+                if e.code == 401 and renewable and attempt == 0:
                     self.refresh()
                     continue
                 die(f'{method} {path}: {e}', 1)
@@ -245,31 +288,45 @@ def cmd_auth(a):
         major = 3
     except (HTTPFailure, ValueError, KeyError):
         try:
-            http('GET', url + '/api/v1/health', ctx=ctx)
-        except HTTPFailure as e:
-            die(f'{url} does not look like Airflow (no /api/v2/version or /api/v1/health: {e})', 1)
-        version, major = None, 2
+            version = json.loads(http('GET', url + '/api/v1/version', ctx=ctx)).get('version')
+        except (HTTPFailure, ValueError):
+            try:
+                http('GET', url + '/api/v1/health', ctx=ctx)
+            except HTTPFailure as e:
+                die(f'{url} does not look like Airflow (no /api/v2/version or /api/v1/health: {e})', 1)
+            version = None
+        major = 2
     print(f'Detected Airflow {version or "2.x"} at {url}', file=sys.stderr)
 
     username = a.username or input('Username: ')
     password = getpass.getpass('Password: ')
     inst = {'url': url, 'major': major, 'version': version, 'username': username, 'password': password,
             'insecure': a.insecure}
-    name = urllib.parse.urlparse(url).netloc
-    try:
-        if major == 3:
-            inst['token'] = fetch_jwt(url, username, password, ctx)
-        else:
-            headers = {'Authorization': Client(name, inst).auth_header()}
-            inst['version'] = json.loads(http('GET', url + '/api/v1/version', headers=headers, ctx=ctx))['version']
-    except HTTPFailure as e:
-        hint = ' (Airflow 2 needs basic_auth in [api] auth_backends)' if major == 2 else ''
-        die(f'login failed: {e}{hint}', 1)
+    api = url + ('/api/v2' if major == 3 else '/api/v1')
 
+    def works(mode: str) -> bool:
+        inst['auth_mode'] = mode
+        inst['credential'] = login(inst, ctx)
+        try:
+            http('GET', api + '/dags?limit=1', headers=auth_headers(inst), ctx=ctx)
+            return True
+        except HTTPFailure as e:
+            if e.code in (401, 403):
+                return False
+            die(f'GET {api}/dags: {e}', 1)
+
+    try:
+        ok = works('jwt') if major == 3 else (works('basic') or works('session'))
+    except HTTPFailure as e:
+        die(f'login failed: {e}', 1)
+    if not ok:
+        die('login succeeded but the API rejected the credentials (does this user have API access?)', 1)
+
+    name = urllib.parse.urlparse(url).netloc
     data = read_auth()
     data['instances'][name] = inst
     write_auth(data)
-    print(f'Authenticated to {name} (Airflow {inst["version"]}) as {username}; wrote {AUTH}')
+    print(f'Authenticated to {name} (Airflow {version or "2.x"}, {inst["auth_mode"]} auth) as {username}; wrote {AUTH}')
 
 
 def cmd_instances(a):
@@ -279,6 +336,7 @@ def cmd_instances(a):
 
 def cmd_dags(c: Client, a):
     dags = c.paged('/dags', 'dags', dag_id_pattern=a.pattern, paused=a.paused)
+    dags = [d for d in dags if not a.pattern or a.pattern.lower() in d['dag_id'].lower()]
     if a.json:
         return print(json.dumps(dags, indent=2))
     rows = []
