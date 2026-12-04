@@ -7,7 +7,7 @@ description: Trigger, monitor and debug Apache Airflow DAG runs (Airflow 2.x and
 
 `airflow-cli` talks to the Airflow REST API. Credentials for each instance live in `$XDG_DATA_HOME/airflow-cli/auth.json`, and `airflow-cli` re-logs in by itself when a session expires. If a command says it isn't authenticated or a login failed, ask the user to run `airflow-cli auth <url>` (add `--insecure` for a self-signed certificate). It prompts for a username and password. Never ask for credentials in the chat.
 
-`airflow-cli instances` lists the saved instances. With more than one, every command needs `-i <host or unique substring>`, for example `airflow-cli -i prod dags`. Pick the instance that owns the DAG. If you aren't sure which one that is, run `airflow-cli -i <name> dags <pattern>` against each.
+`airflow-cli instances` lists the saved instances. With more than one, every command needs `-i <name>`, for example `airflow-cli -i prod dags`. Pick the instance that owns the DAG. If you aren't sure which one that is, run `airflow-cli -i <name> dags <pattern>` against each.
 
 ## Running a DAG
 

@@ -322,8 +322,11 @@ def cmd_auth(a):
     if not ok:
         die('login succeeded but the API rejected the credentials (does this user have API access?)', 1)
 
-    name = urllib.parse.urlparse(url).netloc
     data = read_auth()
+    existing = next((n for n, i in data['instances'].items() if i['url'] == url), None)
+    name = a.name or existing or urllib.parse.urlparse(url).netloc
+    if existing and existing != name:
+        del data['instances'][existing]
     data['instances'][name] = inst
     write_auth(data)
     print(f'Authenticated to {name} (Airflow {version or "2.x"}, {inst["auth_mode"]} auth) as {username}; wrote {AUTH}')
@@ -458,11 +461,12 @@ def cmd_api(c: Client, a):
 
 def main():
     p = argparse.ArgumentParser(prog='airflow-cli', description='Command-line client for Apache Airflow 2.x and 3.x.')
-    p.add_argument('-i', '--instance', help='instance host or unique substring (default: $AIRFLOW_CLI_INSTANCE, or the only one)')
+    p.add_argument('-i', '--instance', help='instance name or unique substring (default: $AIRFLOW_CLI_INSTANCE, or the only one)')
     sub = p.add_subparsers(dest='cmd', required=True)
 
     s = sub.add_parser('auth', help='detect the Airflow version and save credentials')
     s.add_argument('url', help='Airflow URL, e.g. https://airflow.example.com')
+    s.add_argument('-n', '--name', help='short name to select this instance with -i (default: its current name, or the host)')
     s.add_argument('-u', '--username', help='prompted for if omitted')
     s.add_argument('-k', '--insecure', action='store_true', help='skip TLS certificate verification on every request')
 
